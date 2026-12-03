@@ -271,38 +271,103 @@ app.post('/publish', gate, async (req, res) => {
   }
 });
 
-// Selbstheilung (03.12.2026): Ist der letzte Build dieser App gescheitert, baut sie ab jetzt ohne Build-Cache.
-// Nixpacks haengt .next/cache von Build zu Build ein, und Next 16 wiederholt einen einmal gecachten Fehler aus
-// .next/cache/turbopack auch nach der Reparatur. force=true baut ohne diese Cache-Einhaengungen (geprueft auf dem
-// TCF-Server). Einmal reicht nicht: Der alte Cache bleibt liegen, der naechste normale Build scheiterte wieder.
-async function ohneCacheNoetig(rec) {
-  if (rec.ohneCache) return true;
-  if (!rec.lastDeployment) return false;
+// Selbstheilung mit Reinigungsbau (03.12.2026). Nixpacks haengt .next/cache von Build zu Build ein, und Next 16
+// wiederholt einen einmal gecachten Fehler aus .next/cache/turbopack auch nach der Reparatur. Ist der letzte Build
+// einer App gescheitert, baut der naechste normal mit Cache, aber mit vorangestelltem Loeschen dieses Cache-Teils
+// (NIXPACKS_BUILD_CMD, Bau-Befehl aus dem Nixpacks-Plan des gescheiterten Builds). Danach ist der Cache sauber, der
+// Zusatz wird beim naechsten Aufruf wieder entfernt, und die App baut wie alle anderen. Geprueft auf dem TCF-Server:
+// Reinigungsbau gruen, danach normaler Build gruen (ohne Reinigung kam der alte Fehler wieder).
+// Fallback ohne lesbaren Plan oder bei eigenem NIXPACKS_BUILD_CMD der App: einmal force=true (ohne Cache-Einhaengungen).
+const REINIGUNG = 'rm -rf .next/cache/turbopack .next/cache/webpack; ';
+
+async function deployStatus(depUuid) {
   try {
-    const r = await cf('/deployments/' + rec.lastDeployment);
+    const r = await cf('/deployments/' + depUuid);
     const j = await r.json().catch(() => ({}));
-    if (j && j.status === 'failed') {
-      rec.ohneCache = true;
-      return true;
-    }
+    return (j && j.status) || '';
   } catch (e) {
-    // Status nicht lesbar: normal bauen.
+    return '';
   }
-  return false;
+}
+
+async function envListe(appUuid) {
+  try {
+    const r = await cf('/applications/' + appUuid + '/envs');
+    const j = await r.json().catch(() => []);
+    return Array.isArray(j) ? j : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+// Bau-Befehl aus dem Nixpacks-Plan im Protokoll eines Builds (phases.build.cmds, genau ein Befehl), sonst null.
+async function bauBefehl(depUuid) {
+  try {
+    const r = await cf('/deployments/' + depUuid);
+    const j = await r.json().catch(() => ({}));
+    const text = JSON.parse(j.logs || '[]').map((e) => String((e && e.output) || '')).join('\n');
+    const i = text.indexOf('Final Nixpacks plan:');
+    if (i < 0) return null;
+    const anfang = text.indexOf('{', i);
+    let tiefe = 0;
+    let k = anfang;
+    for (; k < text.length; k++) {
+      if (text[k] === '{') tiefe++;
+      else if (text[k] === '}' && --tiefe === 0) break;
+    }
+    const plan = JSON.parse(text.slice(anfang, k + 1));
+    const cmds = plan && plan.phases && plan.phases.build && plan.phases.build.cmds;
+    const cmd = Array.isArray(cmds) && cmds.length === 1 ? String(cmds[0]).trim() : '';
+    return cmd && cmd.length < 200 && !/[\r\n]/.test(cmd) ? cmd : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Entfernt nur den eigenen Zusatz (Wert beginnt mit REINIGUNG), nie einen Bau-Befehl der Person.
+async function reinigungEntfernen(appUuid) {
+  for (const e of await envListe(appUuid)) {
+    if (e && e.key === 'NIXPACKS_BUILD_CMD' && String(e.value || '').startsWith(REINIGUNG) && e.uuid) {
+      await cf('/applications/' + appUuid + '/envs/' + e.uuid, { method: 'DELETE' }).catch(() => null);
+    }
+  }
+}
+
+// Wie soll der naechste Build laufen? { force, reinigung }
+async function bauArt(rec) {
+  let gescheitert = !!rec.ohneCache; // Eintraege aus der ersten Fassung (dauerhaft ohne Cache): einmal reinigen
+  delete rec.ohneCache;
+  if (!gescheitert && rec.lastDeployment) gescheitert = (await deployStatus(rec.lastDeployment)) === 'failed';
+  if (rec.reinigung) {
+    if (gescheitert) return { force: false, reinigung: true }; // Zusatz steht noch: noch einmal reinigen
+    await reinigungEntfernen(rec.appUuid);
+    delete rec.reinigung;
+    return { force: false, reinigung: false };
+  }
+  if (!gescheitert) return { force: false, reinigung: false };
+  const envs = await envListe(rec.appUuid);
+  if (envs.some((e) => e && e.key === 'NIXPACKS_BUILD_CMD')) return { force: true, reinigung: false };
+  const cmd = rec.lastDeployment ? await bauBefehl(rec.lastDeployment) : null;
+  if (!cmd) return { force: true, reinigung: false };
+  const er = await cf('/applications/' + rec.appUuid + '/envs/bulk', {
+    method: 'PATCH',
+    body: JSON.stringify({ data: [{ key: 'NIXPACKS_BUILD_CMD', value: REINIGUNG + cmd, is_preview: false }] }),
+  }).catch(() => null);
+  if (!er || !er.ok) return { force: true, reinigung: false };
+  rec.reinigung = true;
+  return { force: false, reinigung: true };
 }
 
 // Merkt sich den zuletzt angestossenen Build, damit /status ihn nachschlagen kann.
 async function deployAnstossen(rec, deployId) {
-  const ohneCache = await ohneCacheNoetig(rec);
-  const dr = await cf('/deploy?uuid=' + rec.appUuid + '&force=' + (ohneCache ? 'true' : 'false'), { method: 'POST' });
+  const art = await bauArt(rec);
+  const dr = await cf('/deploy?uuid=' + rec.appUuid + '&force=' + (art.force ? 'true' : 'false'), { method: 'POST' });
   const dj = await dr.json().catch(() => ({}));
   const du = dj && dj.deployments && dj.deployments[0] && dj.deployments[0].deployment_uuid;
-  if (du) {
-    rec.lastDeployment = du;
-    store.set(deployId, rec);
-    persist();
-  }
-  return { ok: dr.ok, status: dr.status, deploymentUuid: du || null, ohneCache };
+  if (du) rec.lastDeployment = du;
+  store.set(deployId, rec);
+  persist();
+  return { ok: dr.ok, status: dr.status, deploymentUuid: du || null, ohneCache: art.force, reinigung: art.reinigung };
 }
 
 // 4) Wie ist der letzte Build ausgegangen? Ohne diese Auskunft raet der Assistent
@@ -383,9 +448,12 @@ app.post('/update', gate, async (req, res) => {
       hint: 'Der Build laeuft. Nach ein bis drei Minuten antwortet die Adresse mit dem neuen Stand.',
       webhook: await webhookInfo(rec),
     };
-    if (an.ohneCache) {
+    if (an.reinigung) {
+      out.reinigung = true;
+      out.hint = 'Der Build raeumt einmal den Build-Cache auf, weil ein frueherer Build gescheitert ist. Danach baut die App wieder normal.';
+    } else if (an.ohneCache) {
       out.ohne_cache = true;
-      out.hint = 'Der Build laeuft ohne Build-Cache, weil ein frueherer Build gescheitert ist. Er dauert etwa vier bis sechs Minuten.';
+      out.hint = 'Dieser Build laeuft einmal ohne Build-Cache, weil ein frueherer Build gescheitert ist. Er dauert etwa vier bis sechs Minuten.';
     }
     res.json(out);
   } catch (e) {
