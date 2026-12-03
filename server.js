@@ -271,9 +271,30 @@ app.post('/publish', gate, async (req, res) => {
   }
 });
 
+// Selbstheilung (03.12.2026): Ist der letzte Build dieser App gescheitert, baut sie ab jetzt ohne Build-Cache.
+// Nixpacks haengt .next/cache von Build zu Build ein, und Next 16 wiederholt einen einmal gecachten Fehler aus
+// .next/cache/turbopack auch nach der Reparatur. force=true baut ohne diese Cache-Einhaengungen (geprueft auf dem
+// TCF-Server). Einmal reicht nicht: Der alte Cache bleibt liegen, der naechste normale Build scheiterte wieder.
+async function ohneCacheNoetig(rec) {
+  if (rec.ohneCache) return true;
+  if (!rec.lastDeployment) return false;
+  try {
+    const r = await cf('/deployments/' + rec.lastDeployment);
+    const j = await r.json().catch(() => ({}));
+    if (j && j.status === 'failed') {
+      rec.ohneCache = true;
+      return true;
+    }
+  } catch (e) {
+    // Status nicht lesbar: normal bauen.
+  }
+  return false;
+}
+
 // Merkt sich den zuletzt angestossenen Build, damit /status ihn nachschlagen kann.
 async function deployAnstossen(rec, deployId) {
-  const dr = await cf('/deploy?uuid=' + rec.appUuid + '&force=false', { method: 'POST' });
+  const ohneCache = await ohneCacheNoetig(rec);
+  const dr = await cf('/deploy?uuid=' + rec.appUuid + '&force=' + (ohneCache ? 'true' : 'false'), { method: 'POST' });
   const dj = await dr.json().catch(() => ({}));
   const du = dj && dj.deployments && dj.deployments[0] && dj.deployments[0].deployment_uuid;
   if (du) {
@@ -281,7 +302,7 @@ async function deployAnstossen(rec, deployId) {
     store.set(deployId, rec);
     persist();
   }
-  return { ok: dr.ok, status: dr.status, deploymentUuid: du || null };
+  return { ok: dr.ok, status: dr.status, deploymentUuid: du || null, ohneCache };
 }
 
 // 4) Wie ist der letzte Build ausgegangen? Ohne diese Auskunft raet der Assistent
@@ -354,14 +375,19 @@ app.post('/update', gate, async (req, res) => {
     if (!an.ok) {
       return res.status(502).json({ error: 'Coolify hat den Build abgelehnt (HTTP ' + an.status + ')' });
     }
-    res.json({
+    const out = {
       url: rec.appDomain,
       app: rec.appUuid,
       deployId: id,
       status: 'deploying',
       hint: 'Der Build laeuft. Nach ein bis drei Minuten antwortet die Adresse mit dem neuen Stand.',
       webhook: await webhookInfo(rec),
-    });
+    };
+    if (an.ohneCache) {
+      out.ohne_cache = true;
+      out.hint = 'Der Build laeuft ohne Build-Cache, weil ein frueherer Build gescheitert ist. Er dauert etwa vier bis sechs Minuten.';
+    }
+    res.json(out);
   } catch (e) {
     res.status(500).json({ error: String((e && e.message) || e) });
   }
